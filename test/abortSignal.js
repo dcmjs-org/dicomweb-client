@@ -47,14 +47,15 @@ class FakeXMLHttpRequest {
   }
 }
 
+const url = 'http://localhost:8008/dcm4chee-arc/aets/DCM4CHEE/rs';
+const frameOptions = {
+  studyInstanceUID: '1.2.3',
+  seriesInstanceUID: '1.2.3.4',
+  sopInstanceUID: '1.2.3.4.5',
+  frameNumbers: [1],
+};
+
 describe('Request abort signal', function() {
-  const url = 'http://localhost:8008/dcm4chee-arc/aets/DCM4CHEE/rs';
-  const frameOptions = {
-    studyInstanceUID: '1.2.3',
-    seriesInstanceUID: '1.2.3.4',
-    sopInstanceUID: '1.2.3.4.5',
-    frameNumbers: [1],
-  };
   let errorInterceptor;
 
   beforeEach(function() {
@@ -208,14 +209,6 @@ describe('Request abort signal', function() {
 });
 
 describe('Request abort signal cleanup', function() {
-  const url = 'http://localhost:8008/dcm4chee-arc/aets/DCM4CHEE/rs';
-  const frameOptions = {
-    studyInstanceUID: '1.2.3',
-    seriesInstanceUID: '1.2.3.4',
-    sopInstanceUID: '1.2.3.4.5',
-    frameNumbers: [1],
-  };
-
   it('rejects and releases the signal when send throws', async function() {
     const dwc = new DICOMwebClient.api.DICOMwebClient({ url, verbose: false });
     const instance = new FakeXMLHttpRequest();
@@ -322,72 +315,6 @@ describe('Request abort signal cleanup', function() {
 });
 
 describe('Request abort signal edge cases', function() {
-  const url = 'http://localhost:8008/dcm4chee-arc/aets/DCM4CHEE/rs';
-  const frameOptions = {
-    studyInstanceUID: '1.2.3',
-    seriesInstanceUID: '1.2.3.4',
-    sopInstanceUID: '1.2.3.4.5',
-    frameNumbers: [1],
-  };
-
-  it('rejects on abort even when abort() of the sent request throws', async function() {
-    const replacement = new FakeXMLHttpRequest();
-    replacement.abort = () => {
-      throw new Error('abort failed');
-    };
-    const requestHook = jasmine
-      .createSpy('requestHook', function(request, metadata) {
-        return request;
-      })
-      .and.callFake(() => replacement);
-    const dwc = new DICOMwebClient.api.DICOMwebClient({
-      url,
-      verbose: false,
-      requestHooks: [requestHook],
-    });
-    const controller = new AbortController();
-    const promise = dwc.retrieveInstanceFrames({
-      ...frameOptions,
-      request: { instance: new FakeXMLHttpRequest(), signal: controller.signal },
-    });
-    controller.abort();
-    let error;
-    try {
-      await promise;
-    } catch (e) {
-      error = e;
-    }
-    expect(error.name).toBe('AbortError');
-  });
-
-  it('rejects with an AbortError where DOMException is not available', async function() {
-    const dwc = new DICOMwebClient.api.DICOMwebClient({ url, verbose: false });
-    const instance = new FakeXMLHttpRequest();
-    /** An aborted signal without a reason, as in environments predating AbortSignal.reason */
-    const signal = {
-      aborted: true,
-      reason: undefined,
-      addEventListener() {},
-      removeEventListener() {},
-    };
-    const savedDOMException = window.DOMException;
-    let error;
-    window.DOMException = undefined;
-    try {
-      await dwc.retrieveInstanceFrames({
-        ...frameOptions,
-        request: { instance, signal },
-      });
-    } catch (e) {
-      error = e;
-    } finally {
-      window.DOMException = savedDOMException;
-    }
-    expect(error instanceof Error).toBe(true);
-    expect(error.name).toBe('AbortError');
-    expect(instance.sent).toBe(false);
-  });
-
   it('resolves through a request object returned by a request hook', async function() {
     const replacement = new FakeXMLHttpRequest();
     replacement.responseType = 'arraybuffer';

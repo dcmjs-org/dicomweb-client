@@ -101,6 +101,10 @@ let debugLog = () => {};
  * those handlers. A hook that returns a different XMLHttpRequest must open and
  * configure that object itself (method, URL, headers and `responseType`): the
  * client only gives it the event handlers it does not already have.
+ *
+ * A hook that sends a request later (e.g. a retry after a delay), or sends a
+ * different object, must check `metadata.signal` and stop, because the client
+ * aborts only the object that it sent.
  * @typedef {function} RequestHook
  * @param {XMLHttpRequest} request - The original XMLHttpRequest instance.
  * @param {object} metadata - The metadata used by the request.
@@ -349,11 +353,7 @@ class DICOMwebClient {
               console.error(error.response);
             }
 
-            /**
-             * The request has failed, not been aborted: an interceptor that
-             * aborts the signal must not replace this error with the abort
-             * reason.
-             */
+            /** Keep the HTTP error even if the interceptor aborts the signal */
             releaseSignal();
             try {
               errorInterceptor(error);
@@ -389,11 +389,7 @@ class DICOMwebClient {
         const pipedRequest = pipeRequestHooks(requestHooks);
         requestInstance = pipedRequest(requestInstance);
         if (requestInstance !== originalInstance) {
-          /**
-           * A hook returned a different request object. Give it the response
-           * handlers, which were set on the original before the hooks ran (so
-           * hooks can wrap them), unless the hook set its own.
-           */
+          /** A hook returned a different request: give it the handlers it lacks */
           Object.keys(handlers).forEach(key => {
             if (handlers[key] && !requestInstance[key]) {
               requestInstance[key] = handlers[key];
@@ -413,10 +409,7 @@ class DICOMwebClient {
           reject(getAbortReason(signal));
           return;
         }
-        /**
-         * Abort the request object that is actually sent, i.e. after request
-         * hooks may have replaced it.
-         */
+        /** Abort the request that is sent, which a hook may have replaced */
         const sentInstance = requestInstance;
         const onAbort = () => {
           /** Reject first so the promise settles even if abort() throws */
