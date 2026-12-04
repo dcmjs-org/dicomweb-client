@@ -32,6 +32,10 @@ function areValidRequestHooks(requestHooks) {
  * @property {function(ProgressEvent):void} [progressCallback] - A callback function to handle progress events.
  * @property {string} [responseType] - The response type of the request.
  * @property {boolean} [withCredentials] - Whether to include credentials in the request.
+ * @property {AbortSignal} [signal] - Aborts the request. The returned promise then rejects
+ *   with `signal.reason`, or, when the signal has no reason, with an error named
+ *   "AbortError" (a DOMException where the environment provides one). The
+ *   `errorInterceptor` is not called.
  */
 
 /**
@@ -41,10 +45,32 @@ const getRequestOptions = (request = {}) => ({
     instance: request.instance || new XMLHttpRequest(),
     progressCallback: request.progressCallback ||  false,
     withCredentials: request.withCredentials || false,
-    responseType: request.responseType
+    responseType: request.responseType,
+    signal: request.signal,
 })
 
 const getFirstResult = result => result[0];
+
+/**
+ * Error with which a request aborted through an AbortSignal rejects.
+ *
+ * @param {AbortSignal} signal - Aborted signal
+ * @return {*} The signal's reason, or an error named "AbortError" (a
+ *   DOMException where the environment provides one)
+ */
+const getAbortReason = signal => {
+  if (signal.reason !== undefined) {
+    return signal.reason;
+  }
+  const message = 'The operation was aborted.';
+  if (typeof DOMException === 'function') {
+    return new DOMException(message, 'AbortError');
+  }
+  /** Environments with AbortController but no global DOMException (e.g. Node 15-16) */
+  const error = new Error(message);
+  error.name = 'AbortError';
+  return error;
+};
 
 const MEDIATYPES = {
   DICOM: 'application/dicom',
@@ -69,9 +95,24 @@ let debugLog = () => {};
  * A callback with the request instance and metadata information
  * of the currently request being executed that should necessarily
  * return the given request optionally modified.
+ *
+ * The request it receives is already opened, with the request headers and
+ * `responseType` set and the client's event handlers attached; a hook may wrap
+ * those handlers. A hook that returns a different XMLHttpRequest must open and
+ * configure that object itself (method, URL, headers and `responseType`): the
+ * client only gives it the event handlers it does not already have.
+ *
+ * A hook that sends a request later (e.g. a retry after a delay), or sends a
+ * different object, must check `metadata.signal` and stop, because the client
+ * aborts only the object that it sent.
  * @typedef {function} RequestHook
  * @param {XMLHttpRequest} request - The original XMLHttpRequest instance.
  * @param {object} metadata - The metadata used by the request.
+ * @param {string} metadata.method - HTTP method
+ * @param {string} metadata.url - URL of the request
+ * @param {Object} metadata.headers - Request headers, including the client's headers
+ * @param {AbortSignal} [metadata.signal] - The request's abort signal, only present
+ *   when one was given
  */
 
 /**
@@ -219,7 +260,17 @@ class DICOMwebClient {
    */
   _httpRequest(url, method, headers = {}, request = {}) {
     const { errorInterceptor, requestHooks } = this;
-    return new Promise((resolve, reject) => {
+    const { signal } = request;
+    return new Promise((resolvePromise, rejectPromise) => {
+      let resolve = resolvePromise;
+      let reject = rejectPromise;
+      /** Removes the abort listener once one is added */
+      let releaseSignal = () => {};
+      if (signal && signal.aborted) {
+        reject(getAbortReason(signal));
+        return;
+      }
+
       let requestInstance = request.instance ? request.instance : new XMLHttpRequest();
 
       requestInstance.open(method, url, true);
@@ -252,6 +303,10 @@ class DICOMwebClient {
 
       // Handle response message
       requestInstance.onreadystatechange = () => {
+        /** An aborted request has already been rejected with the abort reason */
+        if (signal && signal.aborted) {
+          return;
+        }
         if (requestInstance.readyState === 4) {
           // Accept both 200 OK and 206 Partial Content (for Range requests)
           if (requestInstance.status === 200 || requestInstance.status === 206) {
@@ -262,7 +317,15 @@ class DICOMwebClient {
             // Automatically distinguishes between multipart and singlepart in an array buffer, and
             // converts them into a consistent type.
             if (contentType && contentType.indexOf('multipart') !== -1) {
-              resolve(multipartDecode(requestInstance.response));
+              let parts;
+              try {
+                parts = multipartDecode(requestInstance.response);
+              } catch (error) {
+                /** Settle (and release the abort listener) on a malformed body */
+                reject(error);
+                return;
+              }
+              resolve(parts);
             } else if (requestInstance.responseType === 'arraybuffer') {
               addHeaders(requestInstance.response, headers);
               resolve([requestInstance.response]);
@@ -290,9 +353,14 @@ class DICOMwebClient {
               console.error(error.response);
             }
 
-            errorInterceptor(error);
-
-            reject(error);
+            /** Keep the HTTP error even if the interceptor aborts the signal */
+            releaseSignal();
+            try {
+              errorInterceptor(error);
+            } finally {
+              /** Settle (and release the abort listener) even if the interceptor throws */
+              reject(error);
+            }
           }
         }
       };
@@ -303,12 +371,31 @@ class DICOMwebClient {
       }
 
       if (requestHooks && areValidRequestHooks(requestHooks)) {
+        const originalInstance = requestInstance;
+        const handlers = {
+          onloadstart: originalInstance.onloadstart,
+          onloadend: originalInstance.onloadend,
+          onreadystatechange: originalInstance.onreadystatechange,
+          onprogress: originalInstance.onprogress,
+        };
         const combinedHeaders = Object.assign({}, headers, this.headers);
         const metadata = { method, url, headers: combinedHeaders };
+        if (signal) {
+          /** Lets hooks (e.g. retries) stop when the request is aborted */
+          metadata.signal = signal;
+        }
         const pipeRequestHooks = functions => args =>
           functions.reduce((props, fn) => fn(props, metadata), args);
         const pipedRequest = pipeRequestHooks(requestHooks);
         requestInstance = pipedRequest(requestInstance);
+        if (requestInstance !== originalInstance) {
+          /** A hook returned a different request: give it the handlers it lacks */
+          Object.keys(handlers).forEach(key => {
+            if (handlers[key] && !requestInstance[key]) {
+              requestInstance[key] = handlers[key];
+            }
+          });
+        }
       }
 
       // Add withCredentials to request if needed
@@ -316,10 +403,46 @@ class DICOMwebClient {
         requestInstance.withCredentials = true;
       }
 
-      if (request.data) {
-        requestInstance.send(request.data);
-      } else {
-        requestInstance.send();
+      if (signal) {
+        /** The signal may have been aborted while request hooks ran */
+        if (signal.aborted) {
+          reject(getAbortReason(signal));
+          return;
+        }
+        /** Abort the request that is sent, which a hook may have replaced */
+        const sentInstance = requestInstance;
+        const onAbort = () => {
+          /** Reject first so the promise settles even if abort() throws */
+          reject(getAbortReason(signal));
+          try {
+            sentInstance.abort();
+          } catch (error) {
+            if (this.verbose) {
+              console.warn('failed to abort request: ', error);
+            }
+          }
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        releaseSignal = () => {
+          signal.removeEventListener('abort', onAbort);
+        };
+        const settle = callback => value => {
+          releaseSignal();
+          callback(value);
+        };
+        resolve = settle(resolve);
+        reject = settle(reject);
+      }
+
+      try {
+        if (request.data) {
+          requestInstance.send(request.data);
+        } else {
+          requestInstance.send();
+        }
+      } catch (error) {
+        /** Reject through the wrapper so the abort listener is released */
+        reject(error);
       }
     });
   }
