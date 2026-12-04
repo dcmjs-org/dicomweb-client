@@ -84,26 +84,25 @@ describe('Request abort signal', function() {
   it('aborts an in-flight request and rejects with the abort reason', async function() {
     const dwc = new DICOMwebClient.api.DICOMwebClient({ url, errorInterceptor, verbose: false });
     const instance = new FakeXMLHttpRequest();
-    const controller = new AbortController();
+    // fake signal: CI's Chrome 78 has no AbortSignal.reason
+    const signal = new EventTarget();
+    signal.aborted = false;
     const reason = new Error('tile no longer needed');
     const promise = dwc.retrieveInstanceFrames({
       ...frameOptions,
-      request: { instance, signal: controller.signal },
+      request: { instance, signal },
     });
     expect(instance.sent).toBe(true);
-    controller.abort(reason);
+    signal.aborted = true;
+    signal.reason = reason;
+    signal.dispatchEvent(new Event('abort'));
     let error;
     try {
       await promise;
     } catch (e) {
       error = e;
     }
-    if (controller.signal.reason !== undefined) {
-      expect(error).toBe(reason);
-    } else {
-      /** Browsers without AbortSignal.reason (Chrome < 98) reject with AbortError */
-      expect(error.name).toBe('AbortError');
-    }
+    expect(error).toBe(reason);
     expect(instance.aborted).toBe(true);
     expect(errorInterceptor).not.toHaveBeenCalled();
   });
