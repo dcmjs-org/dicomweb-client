@@ -267,9 +267,8 @@ function multipartDecode(response) {
   const boundaryLength = boundary.length;
   const components = [];
 
-  const headers = header.substring(boundary.length + 2);
-
-  let offset = boundaryLength;
+  // Start at the end of the first boundary, which a preamble may precede
+  let offset = header.indexOf(boundaryString) + boundaryLength;
 
   // Loop until we cannot find any more boundaries
   let boundaryIndex;
@@ -293,12 +292,15 @@ function multipartDecode(response) {
     if (headerTokenIndex === -1) {
       throw new Error('Response message part has no mime header');
     }
+    // Each part has its own headers (DICOM PS3.18 section 8.6.1.2)
+    const headers = uint8ArrayToString(
+      message.subarray(offset, headerTokenIndex),
+    );
     offset = headerTokenIndex + separator.length;
 
     // Extract data from response message, excluding "\r\n"
     const spacingLength = 2;
     const data = response.slice(offset, boundaryIndex - spacingLength);
-    // TODO - extract header data on a per frame basis.
     addHeaders(data, headers);
 
     // Add the data to the array of results
