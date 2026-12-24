@@ -509,7 +509,7 @@ class DICOMwebClient {
     }
     const headers = { Accept: MEDIATYPES.PDF };
 
-    request.responseType = 'json'
+    request.responseType = 'arraybuffer';
 
     return this._httpGet(
       urlWithQueryParams,
@@ -1560,7 +1560,8 @@ class DICOMwebClient {
         request,
       );
     }
-    if (commonMediaType === MEDIATYPES.PDF) {
+    /** The common media type is only `application/` here, so check the whole type */
+    if (mediaTypes.every(({ mediaType }) => mediaType === MEDIATYPES.PDF)) {
       return this._httpGetApplicationPdf(
         url,
         queryParams,
